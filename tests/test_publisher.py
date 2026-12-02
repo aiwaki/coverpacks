@@ -1197,6 +1197,78 @@ def test_scheduled_intent_pins_delivery_and_mode_across_restart_and_option_chang
     assert setup.transport.posts == {} and len(setup.transport.sets) == 1
 
 
+@pytest.mark.parametrize("rejected", ["before", "after"])
+def test_scheduled_photo_processing_failure_reconciles_before_retry(setup, rejected):
+    scheduled_case(setup)
+    config = dict(DAILY_CONFIG, photo_previews=True)
+    setup.transport.fail("send_post", rejected, errors.ImageProcessFailedError(request=None))
+    sends = []
+    original_send = setup.transport.send_post
+
+    async def record_attempt(*args, **kwargs):
+        sends.append((copy.deepcopy(args), copy.deepcopy(kwargs)))
+        return await original_send(*args, **kwargs)
+
+    setup.transport.send_post = record_attempt
+    assert publish_next(setup, config=config, schedule_ahead_seconds=3600)["status"] == "scheduled"
+    assert len(setup.transport.scheduled_posts) == 1 and not setup.transport.posts
+    assert sends[0][1]["photo_path"] and sends[0][1]["schedule_at"] == 2000
+    if rejected == "before":
+        assert sends == [sends[0], sends[0]]
+    else:
+        assert len(sends) == 1
+    operations = [event[0] for event in setup.transport.events]
+    following = operations[operations.index("send_post") + 1:]
+    assert following[:2] == ["find_post", "find_scheduled_post"]
+    assert ("send_post" in following) == (rejected == "before")
+
+
+@pytest.mark.parametrize(("photo", "expected_attempts"), [(True, 2), (False, 1)])
+def test_persistent_photo_processing_failure_is_bounded(setup, photo, expected_attempts):
+    scheduled_case(setup)
+    attempts = []
+
+    async def always_reject(channel, text, random_id, *args, **kwargs):
+        attempts.append(random_id)
+        raise errors.ImageProcessFailedError(request=None)
+
+    setup.transport.send_post = always_reject
+    with pytest.raises(errors.ImageProcessFailedError):
+        publish_next(setup, config=dict(DAILY_CONFIG, photo_previews=photo), schedule_ahead_seconds=3600)
+    post = setup.state.db.execute("SELECT * FROM posts").fetchone()
+    assert attempts == [post["random_id"]] * expected_attempts
+    assert post["status"] == "sending" and post["message_id"] is None
+    assert setup.state.get("last_error") == {"operation": f"send_post:{post['key']}", "type": "ImageProcessFailedError"}
+
+
+@pytest.mark.parametrize("deadline_reached", ["reconciliation", "checkpoint"])
+def test_photo_retry_stops_if_within_send_margin(setup, deadline_reached):
+    clock = scheduled_case(setup)
+    setup.transport.fail("send_post", "before", errors.ImageProcessFailedError(request=None))
+    send_checkpoints = []
+
+    async def checkpoint():
+        if (setup.state.get("last_operation") or "").startswith("send_post:"):
+            send_checkpoints.append(True)
+            if deadline_reached == "checkpoint" and len(send_checkpoints) == 2:
+                clock[0] = 1940
+
+    setup.publisher.checkpoint = checkpoint
+    original_find = setup.transport.find_scheduled_post
+
+    async def check_queue(*args, **kwargs):
+        if deadline_reached == "reconciliation" and send_checkpoints:
+            clock[0] = 1940
+        return await original_find(*args, **kwargs)
+
+    setup.transport.find_scheduled_post = check_queue
+    with pytest.raises(ReconciliationRequired):
+        publish_next(setup, config=dict(DAILY_CONFIG, photo_previews=True), schedule_ahead_seconds=3600)
+    assert sum(e[0] == "send_post" for e in setup.transport.events) == 1
+    assert len(send_checkpoints) == (1 if deadline_reached == "reconciliation" else 2)
+    assert setup.transport.posts == setup.transport.scheduled_posts == {}
+
+
 def test_scheduled_lost_send_response_reconciles_queue_and_checkpoints_without_resend(setup):
     scheduled_case(setup)
     setup.transport.fail("send_post", "after")

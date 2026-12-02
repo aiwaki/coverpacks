@@ -591,8 +591,8 @@ class Publisher:
                                   (result["id"], post["key"]))
         await self._checkpoint()
 
-    async def _post(self, channel, key):
-        post = self.state.db.execute("SELECT * FROM posts WHERE key=?", (key,)).fetchone()
+    async def _reconcile_post(self, channel, post):
+        key = post["key"]
         schedule_at = post["schedule_at"]
         if (schedule_at is not None and (type(schedule_at) is not int or schedule_at <= 0)
                 or post["status"] == "scheduled" and schedule_at is None):
@@ -603,37 +603,53 @@ class Publisher:
             exists = await self._call(f"verify_post:{key}", self.transport.post_exists, channel, post["message_id"])
             if not exists:
                 raise ReconciliationRequired(f"Опубликованное сообщение {post['message_id']} отсутствует. Автоматическое восстановление отключено, чтобы не создавать повторы.")
-            return
+            return True
         if post["status"] == "sending" or schedule_at is not None:
-            lookup_options = {"photo_path": post["photo_path"]} if schedule_at is not None and post["photo_path"] else {}
+            lookup_options = {"photo_path": post["photo_path"]} if post["photo_path"] else {}
             found = await self._call(f"find_post:{key}", self.transport.find_post, channel, post["body"], **lookup_options)
             if found is not None:
                 await self._bind_sent_post(post, found)
-                return
+                return True
         if schedule_at is not None:
             scheduled = await self._call(f"find_scheduled_post:{key}", self.transport.find_scheduled_post,
                                          channel, post["body"], **lookup_options)
             if scheduled is not None:
                 await self._bind_scheduled_post(post, scheduled)
-                return
+                return True
             if post["status"] == "scheduled":
                 raise ReconciliationRequired("Отложенное сообщение отсутствует и в очереди Telegram, и в истории канала. Автоматическая повторная отправка остановлена.")
             if schedule_at <= self.now() + _SCHEDULE_SEND_MARGIN_SECONDS:
                 raise ReconciliationRequired("Закреплённое время публикации уже прошло или слишком близко. Автоматический перенос и немедленная отправка отключены.")
-        with self.state.db:
-            self.state.db.execute("UPDATE posts SET status='sending' WHERE key=?", (key,))
-        photo_options = {"photo_path": post["photo_path"]} if post["photo_path"] else {}
-        if json.loads(post["formatting"]):
-            photo_options["formatting"] = json.loads(post["formatting"])
-        if schedule_at is not None:
-            photo_options["schedule_at"] = schedule_at
-        result = await self._call(f"send_post:{key}", self.transport.send_post,
-                                  channel, post["body"], post["random_id"],
-                                  json.loads(post["documents"]), json.loads(post["links"]), **photo_options)
-        if schedule_at is not None and isinstance(result, dict) and result.get("scheduled") is True:
-            await self._bind_scheduled_post(post, result)
-        else:
-            await self._bind_sent_post(post, result)
+        return False
+
+    async def _post(self, channel, key):
+        for attempt in range(2):
+            post = self.state.db.execute("SELECT * FROM posts WHERE key=?", (key,)).fetchone()
+            if await self._reconcile_post(channel, post):
+                return
+            schedule_at = post["schedule_at"]
+            with self.state.db:
+                self.state.db.execute("UPDATE posts SET status='sending' WHERE key=?", (key,))
+            photo_options = {"photo_path": post["photo_path"]} if post["photo_path"] else {}
+            if json.loads(post["formatting"]):
+                photo_options["formatting"] = json.loads(post["formatting"])
+            if schedule_at is not None:
+                photo_options["schedule_at"] = schedule_at
+            try:
+                result = await self._call(f"send_post:{key}", self.transport.send_post,
+                                          channel, post["body"], post["random_id"],
+                                          json.loads(post["documents"]), json.loads(post["links"]), **photo_options)
+            except errors.ImageProcessFailedError:
+                # A fresh upload can recover a rejected photo. Re-read the ledger,
+                # history and queue before sending it again with the same random_id.
+                if attempt or not post["photo_path"]:
+                    raise
+                continue
+            if schedule_at is not None and isinstance(result, dict) and result.get("scheduled") is True:
+                await self._bind_scheduled_post(post, result)
+            else:
+                await self._bind_sent_post(post, result)
+            return
 
     def _check_set(self, remote, pack, expected):
         if (not isinstance(remote, dict) or not remote.get("creator") or not remote.get("emojis")
